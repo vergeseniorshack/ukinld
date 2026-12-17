@@ -1,0 +1,33 @@
+{
+  "name": "midas",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "description": "Midas — a self-hosted, Bloomberg-style market terminal. Inspired by Gödel Terminal.",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=20"
+  },
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "dev": "pnpm -r --parallel dev",
+    "dev:web": "pnpm --filter @midas/web dev",
+    "dev:server": "pnpm --filter @midas/server dev",
+    "build": "pnpm -r build",
+    "start": "pnpm --filter @midas/server start",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "test:reviewer": "node --test scripts/reviewer_demo.test.mjs scripts/check-repo-policy.test.mjs scripts/check-release-governance.test.mjs scripts/check-shared-hosting.test.mjs",
+    "check:repo-policy": "node scripts/check-repo-policy.mjs",
+    "check:governance": "node scripts/check-release-governance.mjs",
+    "check:shared-hosting": "node scripts/check-shared-hosting.mjs",
+    "reviewer:demo": "node scripts/reviewer_demo.mjs",
+    "clean": "pnpm -r exec rm -rf dist node_modules .vite && rm -rf node_modules"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}

@@ -1,0 +1,905 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import * as ccxt from 'ccxt';
+import type { Exchange, Ticker } from 'ccxt';
+import type {
+  AccountFills,
+  AccountPositions,
+  Balances,
+  CancelResult,
+  Candle,
+  DerivativesInfo,
+  DexPools,
+  DvolSnapshot,
+  DvolSymbol,
+  LiquidationsProvenance,
+  LiquidationSourceCapability,
+  FundingHistoryPoint,
+  HistoryResponse,
+  Interval,
+  NewsItem,
+  OiDelta,
+  OiDeltaWindow,
+  OpenOrders,
+  OptionsChain,
+  OrderBook,
+  OrderRequest,
+  PlacedOrder,
+  ProviderCapabilityManifest,
+  Quote,
+  Screen,
+  ScreenerRow,
+  VenueScreen,
+  SearchResult,
+  SolanaMarket,
+  SolanaNetwork,
+  SolanaStaking,
+  SolanaSwapQuote,
+  SolanaTokenInfo,
+  SolanaTrending,
+  SolanaValidators,
+  SolanaWallet,
+  TermStructure,
+  VenueDerivatives,
+  VenueLiquidations,
+  VenueQuote,
+} from '@midas/shared';
+import { partialEvidenceLimitation } from '@midas/shared';
+import type { DataProvider, HistoryOptions, ScreenerOptions } from './types';
+import { ProviderError } from './types';
+import {
+  withProviderReceipt,
+} from './receipts';
+import {
+  getDexPools,
+  getSolanaDexPools,
+  getSolanaMarket,
+  getSolanaNetwork,
+  getSolanaQuote,
+  getSolanaStaking,
+  getSolanaToken,
+  getSolanaTrending,
+  getSolanaValidators,
+  getSolanaWallet,
+} from './ccxt/onchain';
+import { ccxtKeysConfigured } from './balances';
+import {
+  fetchBalances,
+  fetchFills,
+  fetchOpenOrders,
+  fetchOrder,
+  fetchPositions,
+  hasAccountKeys,
+} from './ccxt/account';
+import { INTERVAL_SECONDS, RANGE_SECONDS, sortScreener } from './util';
+
+import {
+  TIMEFRAME_MAP,
+  ccxtRegistry,
+  isKnownExchange,
+  safeErrorLabel,
+  tickerPrice,
+  timeframeSeconds,
+} from './ccxt/helpers';
+import { fetchDvol, fetchFuturesTermStructure, fetchOptionsChain } from './ccxt/options';
+import { fetchOiDelta } from './ccxt/oiDelta';
+import {
+  getVenueLiquidations,
+  liquidationSourceCapabilities,
+  liquidationsProvenance,
+} from './ccxt/liquidations';
+import {
+  fetchDerivatives,
+  fetchFundingHistory,
+} from './ccxt/derivatives';
+import {
+  buildCompareExchanges,
+  getExchangeQuotes,
+  getVenueDerivatives,
+  getVenueScreen,
+} from './ccxt/venueCompare';
+import { cancelOrder, placeOrder } from './ccxt/trading';
+
+// Re-exported so existing import sites stay stable: providers/ccxt.test.ts
+// pulls safeErrorLabel + toPerpSymbol, and keys/routes.ts pulls isKnownExchange.
+export { compareExchangeIds, isKnownExchange, safeErrorLabel, toPerpSymbol } from './ccxt/helpers';
+import {
+  aggregateCandles,
+  intervalForSeconds,
+  finiteOrNull,
+  nonNegativeFiniteOrNull,
+  positiveFiniteOrNull,
+  sourceTimestampOrNull,
+} from './ccxt/coerce';
+
+import { buildCcxtCapabilities } from './ccxt/capabilities';
+// Re-exported so the CCXT_PROVIDER_VERSION import site stays stable.
+export { CCXT_PROVIDER_VERSION } from './ccxt/capabilities';
+
+/** Explicit credentials for a per-user provider instance (hosted-tier groundwork). */
+export interface CcxtUserCreds {
+  exchange: string;
+  apiKey: string;
+  secret: string;
+  password?: string;
+}
+
+export interface CcxtProviderDeps {
+  /** Hermetic test seam; production constructs the configured ccxt exchange. */
+  exchange?: Exchange;
+  /** Hermetic cross-venue fan-out clients. */
+  compareExchanges?: Exchange[];
+  /** Hermetic Deribit public client for options tests. */
+  deribit?: Exchange;
+  now?: () => number;
+}
+
+/**
+ * Live crypto market data via CCXT — one integration, ~100+ exchanges, with
+ * public market-data endpoints that require no API keys. This is the cornerstone
+ * of Midas's crypto-native direction (see VISION.md).
+ *
+ * Exchange is chosen with MIDAS_CCXT_EXCHANGE (default "binance"). Symbols use
+ * CCXT unified form (BASE/QUOTE, e.g. BTC/USDT); a BASE-QUOTE form is also
+ * accepted as a convenience.
+ *
+ * Note: requires outbound network access to the exchange's API. In
+ * restricted/sandboxed environments use the `mock` provider instead.
+ */
+export class CcxtProvider implements DataProvider {
+  readonly name: string;
+  readonly live = true;
+  readonly capabilities: ProviderCapabilityManifest;
+  // `exchange`, `exchangeId` and `now` are public so the extracted ccxt/*
+  // readers can take this provider as their CcxtReadContext (visibility-only).
+  readonly exchange: Exchange;
+  readonly exchangeId: string;
+  /** True when constructed from explicit per-user creds (vs operator env). Public for CcxtReadContext. */
+  readonly userKeyed: boolean;
+  private marketsPromise: Promise<unknown> | null = null;
+  private compareExchangesCache: Exchange[] | null = null;
+  /** Injected clock; public so extracted ccxt/* readers satisfy CcxtReadContext. */
+  readonly now: () => number;
+
+  constructor(creds?: CcxtUserCreds, deps: CcxtProviderDeps = {}) {
+    const id = (creds?.exchange ?? deps.exchange?.id ?? process.env.MIDAS_CCXT_EXCHANGE ?? 'binance').toLowerCase();
+    // Allowlist against ccxt's own registry — NOT a `typeof === 'function'`
+    // check. `registry['constructor']` (and 'toString', 'valueOf', …) are
+    // inherited Object members that ARE functions, so a crafted exchange id
+    // would slip past a typeof guard and `new Object(config)` silently. The
+    // exchanges array is the authoritative set of real ids.
+    if (!isKnownExchange(id)) {
+      throw new Error(`Unknown ccxt exchange "${id}". See ccxt.exchanges for valid ids.`);
+    }
+    const registry = ccxtRegistry();
+    const ExchangeCtor = registry[id];
+    // Optional READ-ONLY API keys for account reads (balances). Supplied via the
+    // operator's own environment — or, for a per-user instance, via explicit
+    // creds that must NEVER mix with the env (a user-keyed provider gets no
+    // operator secondary venue and no operator stream, below). Midas is
+    // non-custodial and the keyed path only ever calls read methods.
+    const exchangeConfig: Record<string, unknown> = { enableRateLimit: true };
+    const apiKey = creds?.apiKey ?? process.env.MIDAS_CCXT_API_KEY;
+    const secret = creds?.secret ?? process.env.MIDAS_CCXT_SECRET;
+    const password = creds ? creds.password : process.env.MIDAS_CCXT_PASSWORD;
+    if (apiKey && secret) {
+      exchangeConfig.apiKey = apiKey;
+      exchangeConfig.secret = secret;
+      if (password) exchangeConfig.password = password;
+    }
+    this.exchange = deps.exchange ?? new ExchangeCtor(exchangeConfig);
+    this.exchangeId = id;
+    this.userKeyed = Boolean(creds);
+    this.name = `ccxt:${id}`;
+    this.now = deps.now ?? Date.now;
+    if (deps.compareExchanges) this.compareExchangesCache = deps.compareExchanges;
+    if (deps.deribit) this.deribitClient = deps.deribit;
+
+    // Optional SECOND keyed venue for the multi-venue account view. Same
+    // non-custodial rules: read-only keys from the operator's env, account
+    // reads only — the trading write path never touches this client.
+    const id2 = (process.env.MIDAS_CCXT_EXCHANGE_2 ?? '').toLowerCase();
+    const key2 = process.env.MIDAS_CCXT_API_KEY_2;
+    const secret2 = process.env.MIDAS_CCXT_SECRET_2;
+    if (!this.userKeyed && id2 && id2 !== id && isKnownExchange(id2) && key2 && secret2) {
+      const Ctor2 = registry[id2];
+      if (typeof Ctor2 === 'function') {
+        const cfg2: Record<string, unknown> = { enableRateLimit: true, apiKey: key2, secret: secret2 };
+        if (process.env.MIDAS_CCXT_PASSWORD_2) cfg2.password = process.env.MIDAS_CCXT_PASSWORD_2;
+        this.secondary = { ex: new Ctor2(cfg2), id: id2 };
+      }
+    }
+    this.capabilities = buildCcxtCapabilities({ id, name: this.name, keyed: this.hasKeys(), has: this.exchange.has });
+  }
+
+  /** Optional second keyed venue; public so extracted ccxt/* readers satisfy CcxtReadContext. */
+  readonly secondary: { ex: Exchange; id: string } | null = null;
+
+  /** Whether THIS instance can make keyed account reads (creds or operator env). */
+  private hasKeys(): boolean {
+    return hasAccountKeys(this);
+  }
+
+  /**
+   * Best-effort account-change nudge via ccxt.pro watchOrders. READ-ONLY —
+   * the stream only tells us "something changed"; the watcher's REST poll
+   * stays the source of truth, so a broken stream degrades to plain polling.
+   */
+  streamAccountNudge(onChange: () => void): (() => void) | null {
+    if (this.userKeyed || !ccxtKeysConfigured()) return null;
+    const pro = (ccxt as unknown as { pro?: Record<string, new (config: object) => Exchange> }).pro;
+    const Ctor = pro?.[this.exchangeId];
+    if (typeof Ctor !== 'function') return null;
+    const config: Record<string, unknown> = {
+      enableRateLimit: true,
+      apiKey: process.env.MIDAS_CCXT_API_KEY,
+      secret: process.env.MIDAS_CCXT_SECRET,
+    };
+    if (process.env.MIDAS_CCXT_PASSWORD) config.password = process.env.MIDAS_CCXT_PASSWORD;
+    const ws = new Ctor(config) as Exchange & {
+      watchOrders?: () => Promise<unknown>;
+      close?: () => Promise<void>;
+    };
+    if (!ws.has['watchOrders'] || typeof ws.watchOrders !== 'function') {
+      void ws.close?.();
+      return null;
+    }
+    let stopped = false;
+    void (async () => {
+      while (!stopped) {
+        try {
+          await ws.watchOrders!();
+          if (!stopped) onChange();
+        } catch {
+          // Stream hiccup — back off, then resubscribe; polling covers the gap.
+          await new Promise((resolve) => setTimeout(resolve, 5000).unref?.());
+        }
+      }
+    })();
+    return () => {
+      stopped = true;
+      void ws.close?.();
+    };
+  }
+
+  async getQuote(symbol: string): Promise<Quote> {
+    const s = this.normalize(symbol);
+    try {
+      const ticker = await this.exchange.fetchTicker(s);
+      return this.toQuote(s, ticker);
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      throw new ProviderError(this.describe(err, s), 502, s);
+    }
+  }
+
+  async getQuotes(symbols: string[]): Promise<Quote[]> {
+    const normalized = symbols.map((s) => this.normalize(s));
+
+    if (this.exchange.has['fetchTickers']) {
+      try {
+        const dict = await this.exchange.fetchTickers(normalized);
+        return normalized
+          .map((s) => {
+            const t = dict[s];
+            if (!t) return null;
+            try {
+              return this.toQuote(s, t);
+            } catch {
+              // A ticker with no usable price is dropped from the batch rather
+              // than failing every symbol — and never zeroed into a fake quote.
+              return null;
+            }
+          })
+          .filter((q): q is Quote => q !== null);
+      } catch {
+        // Some exchanges reject a symbol filter — fall back to per-symbol fetches.
+      }
+    }
+
+    const settled = await Promise.allSettled(normalized.map((s) => this.getQuote(s)));
+    return settled
+      .filter((r): r is PromiseFulfilledResult<Quote> => r.status === 'fulfilled')
+      .map((r) => r.value);
+  }
+
+  async getHistory(symbol: string, opts: HistoryOptions): Promise<HistoryResponse> {
+    const s = this.normalize(symbol);
+    const timeframe = this.resolveTimeframe(opts.interval);
+    const rangeSec = RANGE_SECONDS[opts.range];
+    // Size the window from the ACTUALLY-fetched timeframe, not the requested
+    // interval (they differ when a timeframe is substituted). ccxt returns bars
+    // starting AT `since` capped at `limit`, so anchoring `since` at the full
+    // range start while clamping `limit` to 1000 drops the NEWEST bars. Derive
+    // `since` from the clamped bar count so the window is always the most recent.
+    const barSec = timeframeSeconds(timeframe) || INTERVAL_SECONDS[opts.interval];
+    const limit = Math.min(Math.max(Math.floor(rangeSec / barSec), 2), 1000);
+    const since = this.now() - limit * barSec * 1000;
+
+    try {
+      const rows = (await this.exchange.fetchOHLCV(s, timeframe, since, limit)) as number[][];
+      if (!Array.isArray(rows)) {
+        throw new ProviderError(`${this.name} ${s}: malformed OHLCV response`, 502, s, 'malformed-upstream');
+      }
+      const candles: Candle[] = [];
+      let omitted = 0;
+      for (const row of rows) {
+        const [ts, open, high, low, close, volume] = row;
+        if (
+          sourceTimestampOrNull(ts) === null ||
+          positiveFiniteOrNull(open) === null ||
+          positiveFiniteOrNull(high) === null ||
+          positiveFiniteOrNull(low) === null ||
+          positiveFiniteOrNull(close) === null ||
+          nonNegativeFiniteOrNull(volume) === null
+        ) {
+          omitted += 1;
+          continue;
+        }
+        candles.push({
+          time: Math.floor(ts / 1000),
+          open,
+          high,
+          low,
+          close,
+          volume,
+        });
+      }
+      if (rows.length === 0) {
+        throw new ProviderError(`${this.name} ${s}: upstream returned no OHLCV rows`, 502, s, 'upstream-unavailable');
+      }
+      if (candles.length === 0) {
+        throw new ProviderError(
+          `${this.name} ${s}: upstream returned only malformed OHLCV rows`,
+          502,
+          s,
+          'malformed-upstream',
+        );
+      }
+      // Strip the perp settle suffix so BTC/USDT:USDT reports currency 'USDT'.
+      const quote = (s.split('/')[1] ?? '').replace(/:.*$/, '');
+      // The response interval must honestly describe its candles. When the
+      // fetched timeframe differs from the requested interval (TIMEFRAME_MAP
+      // substitution or an exchange capability fallback), aggregate the fetched
+      // bars up to the requested bucket; when the requested interval is not a
+      // clean multiple of the fetched timeframe (e.g. 90m from 1h bars), label
+      // the response with the timeframe actually served instead of mislabeling.
+      const intervalSec = INTERVAL_SECONDS[opts.interval];
+      let interval: Interval = opts.interval;
+      let out = candles;
+      if (barSec > 0 && barSec !== intervalSec) {
+        if (intervalSec % barSec === 0) {
+          out = aggregateCandles(candles, intervalSec);
+        } else {
+          const actual = intervalForSeconds(barSec);
+          if (!actual) {
+            throw new ProviderError(
+              `${this.name} cannot serve ${opts.interval} history for ${s}: the fetched timeframe ${timeframe} has no clean label.`,
+              502,
+              s,
+            );
+          }
+          interval = actual;
+        }
+      }
+      const value: HistoryResponse = {
+        symbol: s,
+        interval,
+        range: opts.range,
+        currency: quote,
+        candles: out,
+      };
+      const last = out.at(-1);
+      return withProviderReceipt(this, value, {
+        datasetFamily: 'history',
+        instrument: s,
+        venue: this.exchangeId,
+        provenance: 'live',
+        sourceAsOf: last == null ? null : last.time * 1000,
+        coverage: `${interval} candles over ${opts.range}`,
+        expectedCadenceMs: barSec * 1_000,
+        maxAgeMs: barSec * 2_000,
+        units: { time: 'unix-seconds', ohlc: quote || 'quote-asset', volume: 'base-asset' },
+        limitations: [
+          ...(omitted > 0
+            ? [partialEvidenceLimitation(`${omitted} malformed upstream OHLCV rows were omitted.`)]
+            : []),
+          ...(last == null ? ['No complete upstream OHLCV row was returned; source as-of is unknown.'] : []),
+        ],
+      }, this.now());
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      throw new ProviderError(this.describe(err, s), 502, s);
+    }
+  }
+
+  async getOrderBook(symbol: string, depth = 25): Promise<OrderBook> {
+    const s = this.normalize(symbol);
+    // Capability-gated like every other conditional read: a venue that declares
+    // no depth endpoint says so, rather than surfacing a runtime type error.
+    if (!this.exchange.has['fetchOrderBook']) {
+      throw new ProviderError(
+        `Order book (Level 2) is not available from ${this.exchangeId}`,
+        501,
+        s,
+      );
+    }
+    try {
+      const observedAt = this.now();
+      const ob = await this.exchange.fetchOrderBook(s, depth);
+      const countLevels = (rows: unknown): number => (Array.isArray(rows) ? rows.length : 0);
+      const toLevels = (rows: number[][]) =>
+        rows
+          .slice(0, depth)
+          .map(([price, amount]) => ({ price: positiveFiniteOrNull(price), amount: positiveFiniteOrNull(amount) }))
+          .filter((level): level is { price: number; amount: number } => level.price !== null && level.amount !== null);
+      // A venue that omits its snapshot time leaves the age UNKNOWN. Stamping
+      // the server clock here would claim the book is current when it may be
+      // arbitrarily old, so the null rides through to the receipt as an
+      // explicit unknown-freshness limitation.
+      const sourceAsOf = positiveFiniteOrNull(ob.timestamp);
+      const bids = toLevels(ob.bids as number[][]);
+      const asks = toLevels(ob.asks as number[][]);
+      const value: OrderBook = { symbol: s, bids, asks, timestamp: sourceAsOf };
+      const requestedBids = countLevels(ob.bids);
+      const requestedAsks = countLevels(ob.asks);
+      const truncated = requestedBids > depth || requestedAsks > depth;
+      const droppedBids = Math.min(requestedBids, depth) - bids.length;
+      const droppedAsks = Math.min(requestedAsks, depth) - asks.length;
+      return withProviderReceipt(this, value, {
+        datasetFamily: 'order-book',
+        instrument: s,
+        venue: this.exchangeId,
+        provenance: 'live',
+        sourceAsOf,
+        coverage: `${bids.length} bid and ${asks.length} ask level(s) at depth ${depth}.`,
+        units: { price: 'quote-asset', amount: 'base-asset' },
+        limitations: [
+          ...(sourceAsOf === null ? ['The venue order book omitted its snapshot timestamp.'] : []),
+          ...(truncated ? [`The venue returned more than ${depth} level(s) per side; the book was truncated to the requested depth.`] : []),
+          ...(droppedBids > 0 || droppedAsks > 0
+            ? [partialEvidenceLimitation(`${droppedBids + droppedAsks} level(s) had no usable price or size and were dropped.`)]
+            : []),
+          ...(bids.length === 0 || asks.length === 0
+            ? [partialEvidenceLimitation('One side of the book returned no usable levels; spread and imbalance are not computable.')]
+            : []),
+        ],
+      }, observedAt);
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      throw new ProviderError(this.describe(err, s), 502, s);
+    }
+  }
+
+  async getExchangeQuotes(symbol: string): Promise<VenueQuote[]> {
+    return getExchangeQuotes(this, symbol);
+  }
+
+  async getVenueDerivatives(symbol: string): Promise<VenueDerivatives[]> {
+    return getVenueDerivatives(this, symbol);
+  }
+
+  async getDerivatives(symbol: string): Promise<DerivativesInfo> {
+    return fetchDerivatives(this, symbol);
+  }
+
+  /** Public so the extracted ccxt/liquidations.ts reader satisfies CcxtReadContext. */
+  liquidationSourceCapabilities(): LiquidationSourceCapability[] {
+    return liquidationSourceCapabilities(this);
+  }
+
+  async getVenueLiquidations(symbol: string): Promise<VenueLiquidations[]> {
+    return getVenueLiquidations(this, symbol);
+  }
+
+  liquidationsProvenance(): LiquidationsProvenance {
+    return liquidationsProvenance(this);
+  }
+
+  async getDexPools(symbol: string): Promise<DexPools> {
+    return getDexPools(this, symbol);
+  }
+
+  /** Read-only Solana network health (env-gated live RPC; honest 'unavailable' otherwise). */
+  async getSolanaNetwork(): Promise<SolanaNetwork> {
+    return getSolanaNetwork(this);
+  }
+
+  /** Read-only Solana wallet inspector (env-gated live RPC; honest 'unavailable' otherwise). */
+  async getSolanaWallet(address: string): Promise<SolanaWallet> {
+    return getSolanaWallet(this, address);
+  }
+
+  /** Trending Solana tokens (env-gated live GeckoTerminal; honest 'unavailable' otherwise). */
+  async getSolanaTrending(): Promise<SolanaTrending> {
+    return getSolanaTrending();
+  }
+
+  /** Solana-network DEX pools for an asset (env-gated live GeckoTerminal; honest otherwise). */
+  async getSolanaDexPools(symbol: string): Promise<DexPools> {
+    return getSolanaDexPools(this, symbol);
+  }
+
+  /** Solana validator leaderboard (env-gated live RPC; honest 'unavailable' otherwise). */
+  async getSolanaValidators(): Promise<SolanaValidators> {
+    return getSolanaValidators();
+  }
+
+  /** Solana native staking economics (env-gated live RPC; honest 'unavailable' otherwise). */
+  async getSolanaStaking(): Promise<SolanaStaking> {
+    return getSolanaStaking();
+  }
+
+  /** SPL token (mint) explorer (env-gated live RPC; honest 'unavailable' otherwise). */
+  async getSolanaToken(mint: string): Promise<SolanaTokenInfo> {
+    return getSolanaToken(this, mint);
+  }
+
+  /** Read-only Jupiter swap quote — QUOTE ONLY, never a swap tx (env-gated; honest otherwise). */
+  async getSolanaQuote(input: string, output: string, amount: number): Promise<SolanaSwapQuote> {
+    return getSolanaQuote(input, output, amount);
+  }
+
+  /** Solana ecosystem market overview (env-gated live GeckoTerminal; honest otherwise). */
+  async getSolanaMarket(): Promise<SolanaMarket> {
+    return getSolanaMarket(this);
+  }
+
+  async getBalances(): Promise<Balances> {
+    return fetchBalances(this);
+  }
+
+  async getOpenOrders(): Promise<OpenOrders> {
+    return fetchOpenOrders(this);
+  }
+
+  async getPositions(): Promise<AccountPositions> {
+    return fetchPositions(this);
+  }
+
+  async getFills(symbol?: string): Promise<AccountFills> {
+    return fetchFills(this, symbol);
+  }
+
+  /**
+   * Look up one order's current state. READ-ONLY — fetchOrder only; feeds the
+   * account watcher's closed-order resolution and TICKET's status tracking.
+   * The mapPlacedOrder fallbacks only apply to fields the exchange omits.
+   */
+  async getOrder(id: string, symbol: string): Promise<PlacedOrder> {
+    return fetchOrder(this, id, symbol);
+  }
+
+  /**
+   * Cancel a resting order. LIVE under the cancel-only posture: the route
+   * (routes/account.ts) proves the id sits in the caller's OWN open-orders
+   * list before this is ever called, so this write can only reduce the
+   * caller's exposure — it moves no funds, needs no notional cap.
+   *
+   * Outcomes are honest: exchange confirmation → CancelResult; already
+   * filled/canceled → 409; timeout/network → 502 "outcome unknown" (never a
+   * claimed cancel); other rejections → 502 with the order still open.
+   * Errors are classified WITHOUT leaking the raw ccxt message (signed URLs).
+   */
+  async cancelOrder(id: string, symbol: string): Promise<CancelResult> {
+    return cancelOrder(this, id, symbol);
+  }
+
+  /**
+   * Place a LIVE order. FAIL-CLOSED under the execution safety hold: throws
+   * the same TradingSafetyHold shape the route layer returns (routes/account.ts).
+   * Defense in depth — the POST /api/orders route returns its 503 before ever
+   * reaching this method, and this provider throw guarantees no other caller
+   * (present or future) can execute a live write while the hold stands.
+   */
+  async placeOrder(_req: OrderRequest): Promise<PlacedOrder> {
+    return placeOrder(_req);
+  }
+
+  async getFundingHistory(symbol: string, limit: number): Promise<FundingHistoryPoint[]> {
+    return fetchFundingHistory(this, symbol, limit);
+  }
+
+  /**
+   * OI-delta positioning for a perp over a lookback window: the venue's OI
+   * history (fetchOpenInterestHistory, where the venue publishes one — Binance,
+   * Bybit, OKX, Gate do; Deribit and Kraken Futures do not) paired with OHLCV
+   * closes over the same window, then reduced to the ΔOI × Δprice quadrant by
+   * the shared summarizeOiDelta helper.
+   *
+   * Basis: ccxt's OpenInterest structure carries openInterestAmount
+   * (contracts/base units) alongside openInterestValue (notional). The delta
+   * prefers the contract-denominated scalar — price-invariant positioning —
+   * and falls back to notional with the basis labeled on `oiBasis` plus a
+   * receipt limitation, because notional OI drifts with price and would read
+   * a flat-position rally as a buildup.
+   *
+   * Alignment: each OI observation is paired with the close of the price bar
+   * whose floor-aligned bucket it falls into — bucket width = the OI timeframe
+   * (5m/15m/1h/4h per window). Some venues timestamp OI at the PERIOD END while
+   * OHLCV bars are stamped at the period start, so an observation one bucket
+   * ahead of its bar is paired back one bucket; anything further off is left
+   * price-null. Classification requires prices at the exact first and last OI
+   * endpoints; inner priced points never shorten the requested comparison.
+   *
+   * A venue without an OI-history read, an empty history, or a failed read is
+   * an honest 'unavailable' — a delta is NEVER synthesized from two
+   * point-in-time snapshots and presented as history.
+   */
+  async getOiDelta(symbol: string, window: OiDeltaWindow): Promise<OiDelta> {
+    return fetchOiDelta(this, symbol, window);
+  }
+
+  // -- Deribit options / DVOL / term structure ------------------------------
+  //
+  // Options and dated-futures boards are read from DERIBIT regardless of
+  // MIDAS_CCXT_EXCHANGE: Deribit is where BTC/ETH options and the DVOL index
+  // actually trade (the configured venue — e.g. binance — lists no European
+  // options and no volatility index). A dedicated, public (keyless) client is
+  // used, built lazily so a non-crypto deployment never constructs it. Every
+  // read is READ-ONLY market data; unsupported/unlisted data is unavailable,
+  // while transport or malformed upstream failures throw sanitized errors.
+
+  private deribitClient: Exchange | null = null;
+
+  /** The lazy, public Deribit client for the options surface (CcxtReadContext). */
+  deribit(): Exchange {
+    if (!this.deribitClient) {
+      this.deribitClient = new (ccxtRegistry()['deribit'])({ enableRateLimit: true });
+    }
+    return this.deribitClient;
+  }
+
+  /**
+   * The Deribit DVOL volatility index (30-day forward-looking implied vol).
+   * ccxt exposes no unified method for it, so this uses the deribit client's
+   * implicit get_volatility_index_data endpoint — guarded by a typeof check,
+   * Unsupported capability is an honest unavailable result. Operational and
+   * malformed upstream failures throw a sanitized ProviderError so status can
+   * distinguish them from ordinary lack of support.
+   */
+  async getDvol(symbol: DvolSymbol): Promise<DvolSnapshot> {
+    return fetchDvol(this, symbol);
+  }
+
+  /**
+   * Dated-futures term structure for an underlying from Deribit: the listed
+   * futures (swap:false, future:true) priced from their tickers, with the
+   * annualized basis vs the perpetual mark. Futures with no usable price are
+   * dropped rather than shown with a fabricated basis; an underlying with no
+   * dated futures is an honest 'unavailable'.
+   */
+  async getFuturesTermStructure(symbol: string): Promise<TermStructure> {
+    return fetchFuturesTermStructure(this, symbol);
+  }
+
+  /**
+   * Options chain for an underlying at one expiry (nearest by default), from
+   * Deribit's single book-summary-by-currency read: strikes around the money
+   * with call/put OI and marks, plus max pain and the put/call OI ratio from
+   * the shared helpers. Marks convert from the inverse (base-currency) quote
+   * to USD via the underlying price. IV is passed through only when the venue
+   * reports it (mark_iv) — never implied from the mark.
+   */
+  async getOptionsChain(symbol: string, expiry: number | 'nearest' = 'nearest'): Promise<OptionsChain> {
+    return fetchOptionsChain(this, symbol, expiry);
+  }
+
+  async getVenueScreen(opts: ScreenerOptions): Promise<VenueScreen[]> {
+    return getVenueScreen(this, opts);
+  }
+
+  async screen(opts: ScreenerOptions): Promise<Screen> {
+    const quote = (opts.quote ?? 'USDT').toUpperCase();
+    try {
+      const observedAt = this.now();
+      // No explicit loadMarkets: ccxt loads them inside fetchTickers, and this
+      // read only consumes the returned ticker set (unlike search(), which
+      // walks exchange.symbols). One fewer upstream call per refresh.
+      const tickers = await this.exchange.fetchTickers();
+      const entries = Object.entries(tickers);
+      const rows: ScreenerRow[] = [];
+      let unknownChange = 0;
+      let latest: number | null = null;
+      for (const [sym, t] of entries) {
+        if (!sym.endsWith(`/${quote}`)) continue;
+        const price = tickerPrice(t);
+        if (price == null) continue; // skip pairs with no usable price, not price 0
+        // An unreported 24h change is unknown, not absent: the listing is real
+        // and its price and volume are evidence, so it stays in the universe
+        // and ranks last under the change sort instead of vanishing from it.
+        const changePercent = finiteOrNull(t.percentage);
+        if (changePercent === null) unknownChange += 1;
+        const ts = positiveFiniteOrNull(t.timestamp);
+        if (ts !== null && (latest === null || ts > latest)) latest = ts;
+        rows.push({
+          symbol: sym,
+          name: sym,
+          price,
+          changePercent,
+          volume: nonNegativeFiniteOrNull(t.baseVolume),
+          quoteVolume: nonNegativeFiniteOrNull(t.quoteVolume),
+        });
+      }
+      const value: Screen = {
+        rows: sortScreener(rows, opts.sort).slice(0, opts.limit ?? 50),
+        scanned: entries.length,
+        eligible: rows.length,
+        unknownChange,
+        timestamp: latest,
+      };
+      return withProviderReceipt(this, value, {
+        datasetFamily: 'screener',
+        venue: this.exchangeId,
+        provenance: 'live',
+        sourceAsOf: latest,
+        coverage:
+          `${value.eligible} of ${value.scanned} venue ticker(s) matched ${quote} with a usable price; ` +
+          `${value.rows.length} returned, ranked by ${opts.sort ?? 'volume'}.`,
+        units: { price: quote, changePercent: 'percent', volume: 'base-asset', quoteVolume: quote },
+        limitations: [
+          ...(latest === null ? ['The venue ticker set omitted its source timestamp.'] : []),
+          ...(unknownChange > 0
+            ? [partialEvidenceLimitation(`${unknownChange} of ${value.eligible} eligible ticker(s) reported no 24h change; those rows carry an unknown change and rank last under the change sort.`)]
+            : []),
+          ...(value.eligible === 0
+            ? [partialEvidenceLimitation(`No venue ticker matched ${quote} with a usable price.`)]
+            : []),
+        ],
+      }, observedAt);
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      throw new ProviderError(this.describe(err), 502);
+    }
+  }
+
+  async search(query: string): Promise<SearchResult[]> {
+    const q = query.trim().toUpperCase();
+    if (!q) return [];
+
+    try {
+      await this.ensureMarkets();
+    } catch (err) {
+      throw new ProviderError(this.describe(err), 502);
+    }
+
+    const exchangeName = this.exchange.name ?? this.exchange.id;
+    const results: SearchResult[] = [];
+    for (const sym of this.exchange.symbols ?? []) {
+      if (!sym.toUpperCase().includes(q)) continue;
+      const market = this.exchange.markets?.[sym];
+      if (market && market.active === false) continue;
+      results.push({
+        symbol: sym,
+        name: sym,
+        exchange: exchangeName,
+        type: (market?.type ?? 'crypto').toUpperCase(),
+      });
+      if (results.length >= 25) break;
+    }
+    return results;
+  }
+
+  async getNews(): Promise<NewsItem[]> {
+    // CCXT is market-data only; crypto news is sourced from a separate provider.
+    return [];
+  }
+
+  // -- internals -----------------------------------------------------------
+
+  /** BTC-USD → BTC/USD; already-unified symbols pass through. Public for CcxtReadContext. */
+  normalize(symbol: string): string {
+    const s = symbol.trim().toUpperCase();
+    return s.includes('/') ? s : s.replace('-', '/');
+  }
+
+  private ensureMarkets(): Promise<unknown> {
+    if (!this.marketsPromise) {
+      this.marketsPromise = this.exchange.loadMarkets().catch((err: unknown) => {
+        this.marketsPromise = null; // allow retry on next request
+        throw err;
+      });
+    }
+    return this.marketsPromise;
+  }
+
+  private toQuote(symbol: string, t: Ticker): Quote {
+    const [base, rawQuote] = symbol.split('/');
+    const quote = (rawQuote ?? '').replace(/:.*$/, ''); // strip perp settle suffix
+    // mid-from-bid/ask before giving up — and null must NEVER become 0: a
+    // fabricated $0.00 would flow to clients as a real live quote (the same
+    // rule getExchangeQuotes enforces per venue).
+    const price = tickerPrice(t);
+    if (price == null) {
+      throw new ProviderError(`${this.name} ${symbol}: ticker has no price`, 502, symbol, 'malformed-upstream');
+    }
+    const reportedPreviousClose = positiveFiniteOrNull(t.previousClose);
+    const reportedOpen = positiveFiniteOrNull(t.open);
+    const previousClose = reportedPreviousClose ?? reportedOpen;
+    if (previousClose === null) {
+      throw new ProviderError(
+        `${this.name} ${symbol}: ticker has no previous-close evidence`,
+        502,
+        symbol,
+        'malformed-upstream',
+      );
+    }
+    const change = finiteOrNull(t.change) ?? price - previousClose;
+    const changePercent = finiteOrNull(t.percentage) ?? (change / previousClose) * 100;
+    const sourceTimestamp = sourceTimestampOrNull(t.timestamp);
+    const observedAt = this.now();
+
+    const value: Quote = {
+      symbol,
+      name: base && quote ? `${base} / ${quote}` : symbol,
+      currency: quote ?? '',
+      exchange: this.exchange.name ?? this.exchange.id,
+      marketState: 'REGULAR', // crypto trades 24/7
+      price,
+      previousClose,
+      open: reportedOpen,
+      dayHigh: positiveFiniteOrNull(t.high),
+      dayLow: positiveFiniteOrNull(t.low),
+      change,
+      changePercent,
+      volume: nonNegativeFiniteOrNull(t.baseVolume),
+      marketCap: null,
+      fiftyTwoWeekHigh: null,
+      fiftyTwoWeekLow: null,
+      asOf: sourceTimestamp,
+    };
+    return withProviderReceipt(this, value, {
+      datasetFamily: 'quote',
+      instrument: symbol,
+      venue: this.exchangeId,
+      provenance: 'live',
+      sourceAsOf: sourceTimestamp,
+      units: { price: quote || 'quote-asset', volume: 'base-asset' },
+      limitations: [
+        ...(reportedPreviousClose === null
+          ? [partialEvidenceLimitation('Previous close was unavailable; venue open was used as the comparison basis.')]
+          : []),
+        ...(sourceTimestamp === null ? ['The venue ticker omitted its source timestamp.'] : []),
+        ...(value.volume === null
+          ? [partialEvidenceLimitation('The venue ticker omitted valid 24-hour base volume.')]
+          : []),
+      ],
+    }, observedAt);
+  }
+
+  /**
+   * The set of exchanges used for the multi-exchange compare, built once and
+   * cached. Public so extracted ccxt/* readers satisfy CcxtReadContext.
+   */
+  compareExchanges(): Exchange[] {
+    if (!this.compareExchangesCache) {
+      this.compareExchangesCache = buildCompareExchanges();
+    }
+    return this.compareExchangesCache;
+  }
+
+  private resolveTimeframe(interval: Interval): string {
+    const wanted = TIMEFRAME_MAP[interval];
+    const supported = this.exchange.timeframes as Record<string, unknown> | undefined;
+    if (supported && !(wanted in supported)) {
+      // Prefer the nearest finer timeframe ('1h') over jumping to daily, so a
+      // request for a minute/hour interval doesn't silently return daily bars.
+      if ('1h' in supported) return '1h';
+      if ('1d' in supported) return '1d';
+      const first = Object.keys(supported)[0];
+      if (first) return first;
+    }
+    return wanted;
+  }
+
+  /** Public so the extracted ccxt/account.ts readers satisfy CcxtAccountContext. */
+  describe(err: unknown, symbol?: string): string {
+    if (err instanceof ProviderError) return err.message;
+    const ctx = symbol ? ` for ${symbol}` : '';
+    // Never interpolate the raw err.message — it can leak the signed request URL
+    // (HMAC signature, API key) and response body to the client. Use a safe label.
+    return (
+      `ccxt (${this.exchange.id}) request failed${ctx} (${safeErrorLabel(err)}). ` +
+      `Check the symbol format (e.g. BTC/USDT) and that the exchange is reachable.`
+    );
+  }
+}
